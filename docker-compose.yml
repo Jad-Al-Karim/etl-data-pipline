@@ -1,19 +1,29 @@
-version: '3.8'
+name: crypto-etl
+
+x-postgres-env: &postgres-env
+  POSTGRES_USER: ${POSTGRES_USER:?copy .env.example to .env}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+  POSTGRES_DB: ${POSTGRES_DB:?copy .env.example to .env}
+
 services:
   postgres:
-    image: postgres:15
-    environment:
-      POSTGRES_USER: crypto_user
-      POSTGRES_PASSWORD: crypto_password
-      POSTGRES_DB: crypto_db
-    ports:
-      - "5432:5432"
+    image: postgres:15.20
+    restart: unless-stopped
+    environment: *postgres-env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # No host port: use `docker compose exec postgres psql ...` (see README).
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   broker:
-    image: apache/kafka:latest
-    container_name: broker
+    image: apache/kafka:3.9.2
+    restart: unless-stopped
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -24,40 +34,111 @@ services:
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@broker:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      CLUSTER_ID: 'zain-intern-cluster-123'
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?copy .env.example to .env}
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 20
+      start_period: 20s
+
+  kafka-init:
+    image: apache/kafka:3.9.2
+    depends_on:
+      broker:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for t in market_data market_data.dlq; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 --create --if-not-exists --topic "$$t" --partitions 1 --replication-factor 1
+        done
 
   kafka-ui:
-    image: provectuslabs/kafka-ui:latest
+    image: provectuslabs/kafka-ui:v0.7.2
+    restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: local_cluster
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: broker:19092
     depends_on:
-      - broker
+      broker:
+        condition: service_healthy
 
   airflow:
-    image: apache/airflow:2.7.1
-    command: standalone
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    image: crypto-etl-airflow:local
+    restart: unless-stopped
+    # A stale airflow-webserver.pid left in the airflow_home volume by a kill/crash makes
+    # the webserver refuse to start ("Already running on PID ..."), so clear it first.
+    command: ["bash", "-c", "rm -f /opt/airflow/*.pid; exec airflow standalone"]
+    stop_grace_period: 60s
     environment:
-      - AIRFLOW__CORE__LOAD_EXAMPLES=False
-      - _PIP_ADDITIONAL_REQUIREMENTS=kafka-python-ng requests
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+      KAFKA_BOOTSTRAP_SERVERS: broker:19092
+      KAFKA_TOPIC: market_data
+      PRICE_SYMBOL: ${PRICE_SYMBOL:-BTCUSDT}
+      PRICE_API_URL: ${PRICE_API_URL:-https://api.binance.com/api/v3/ticker/price}
     ports:
-      - "8081:8080"
+      - "127.0.0.1:8081:8080"
     volumes:
-      - ./dags:/opt/airflow/dags
+      - ./dags:/opt/airflow/dags:ro
+      - airflow_home:/opt/airflow
     depends_on:
-      - broker
+      kafka-init:
+        condition: service_completed_successfully
     dns:
       - 8.8.8.8
       - 1.1.1.1
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
 
   consumer:
-    image: python:3.9-slim
-    volumes:
-      - ./consumer.py:/app/consumer.py
-    working_dir: /app
-    command: bash -c "pip install kafka-python-ng psycopg2-binary && python consumer.py"
+    build:
+      context: .
+      dockerfile: consumer/Dockerfile
+    image: crypto-etl-consumer:local
+    # Safe to auto-restart: poison messages go to market_data.dlq, offsets are
+    # committed only after the DB commit, and inserts are idempotent.
+    restart: unless-stopped
+    environment:
+      <<: *postgres-env
+      POSTGRES_HOST: postgres
+      KAFKA_BOOTSTRAP_SERVERS: broker:19092
+      KAFKA_TOPIC: market_data
+      KAFKA_DLQ_TOPIC: market_data.dlq
+      KAFKA_GROUP_ID: crypto-db-writer
     depends_on:
-      - broker
-      - postgres
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # Healthy while the main loop has run within the last 60 s.
+      test: ["CMD-SHELL", "python -c \"import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/tmp/consumer.heartbeat')<60 else 1)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  pgdata:
+  kafkadata:
+  airflow_home:

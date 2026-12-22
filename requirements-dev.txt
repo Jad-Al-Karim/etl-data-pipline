@@ -1,0 +1,4 @@
+-r consumer/requirements.txt
+-r airflow/requirements.txt
+requests==2.32.3
+pytest==8.3.4

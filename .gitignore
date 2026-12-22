@@ -1,3 +1,9 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 .env
+.venv/
+.pytest_cache/
+
+# Design notes, fix reports and walkthroughs (kept locally, not published)
+docs/
+FINAL_AUDIT_REPORT.md
